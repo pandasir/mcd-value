@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -140,6 +141,28 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(self._plans(budget=3, mode="balanced"), [],
                          "预算过低时应返回空集而不是硬凑")
 
+    def test_share_plate_is_reachable(self) -> None:
+        """多人分享装必须真的能进候选。
+
+        预剪枝曾把拼盘价也乘上人数，4 人 ¥150 时所有拼盘被误判超预算，
+        94 个真正可行的分享装组合被剪光，CLI 一个都出不来。
+        """
+        plans = self._plans(people=4, budget=150, top=50)
+        self.assertTrue(plans)
+        shares = [p for p in plans
+                  if any(k in l.name for l in p.lines
+                         for k in adviser.SHARE_KEYS)]
+        self.assertTrue(shares, "4 人 ¥150 时一个分享装方案都没出来")
+        for p in shares:
+            self.assertLessEqual(p.total, 150.0 + 1e-6)
+
+    def test_paid_lines_sum_to_total(self) -> None:
+        """明细实付之和必须等于方案总价 —— 券后价不能只在总价里生效。"""
+        for mode in ("value", "balanced", "protein", "light"):
+            for plan in self._plans(mode=mode, budget=60, top=5):
+                paid = round(sum(line.paid for line in plan.lines), 2)
+                self.assertAlmostEqual(paid, plan.total, places=2)
+
 
 class TestPriceTier(unittest.TestCase):
     """价格口径：会员价不能当成人人可买的价格。
@@ -182,6 +205,18 @@ class TestPriceTier(unittest.TestCase):
                 for line in plan.lines:
                     tier = self.idx["items"][line.code].get("priceTier")
                     self.assertNotEqual(tier, "member", f"{mode} 混入会员价：{line.name}")
+
+    def test_plan_tier_reflects_member_items(self) -> None:
+        """用了会员价商品的方案，方案级口径必须标 member，不能冒充 standard。"""
+        pool = adviser.build_pool(self.idx, set(), allow_member=True)
+        plans = self._solve(pool, budget=200, top=20)
+        used = [p for p in plans
+                if any(self.idx["items"][l.code].get("priceTier") == "member"
+                       for l in p.lines)]
+        self.assertTrue(used, "该预算下应能选出用到会员价商品的方案")
+        for p in used:
+            self.assertEqual(p.price_tier, "member",
+                             f"含会员价商品的方案被标成 {p.price_tier}")
 
     def _solve(self, pool: list, **kw) -> list:
         """按给定约束跑一次求解。"""
@@ -376,6 +411,54 @@ class TestCli(unittest.TestCase):
             self.assertIn("order_items", plan)
             self.assertIn("nutrition", plan)
             self.assertIn("total", plan)
+
+    def test_invalid_inputs_are_rejected(self) -> None:
+        """非法人数/预算应给出可读错误（退出码 2），而不是在求解器里除零。"""
+        for flag, value in (("--people", "0"), ("--budget", "-5"), ("--top", "0")):
+            proc = subprocess.run(
+                [PY, str(ROOT / "scripts" / "adviser.py"), flag, value],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 2, f"{flag} {value} 未被拒绝")
+            self.assertIn(flag, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_discount_top_is_respected(self) -> None:
+        """--discount-top 控制展示条数（旧实现里传 --top 反而被忽略）。"""
+        out = run_cli("--discounts", "--discount-top", "1")
+        self.assertIn("差额最大的 1 件", out)
+
+
+class TestCouponAnnotation(unittest.TestCase):
+    """券标注不得与总价重复计同一张券。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """装载一次索引，供全部用例复用。"""
+        cls.idx = adviser.load_index()
+
+    def test_applied_coupon_is_not_listed_again(self) -> None:
+        """已折进总价的券，不应再出现在「本单还可再用」里。"""
+        code = next(c for c, it in self.idx["items"].items()
+                    if it["name"] == "麦咖啡™美式")
+        lines, total, hits, _ = adviser.apply_coupons([(code, 2)], self.idx)
+        self.assertTrue(hits, "美式券未命中，测试前提失效")
+        plan = adviser.Plan(mode="balanced", people=2, lines=lines, total=total)
+        coupon = SimpleNamespace(title=hits[0], face_value=2.0,
+                                 value_source="reverse", kind="fixed_price")
+        self.assertEqual(adviser.coupons_for_plan(plan, self.idx, [coupon]), [])
+
+    def test_unapplied_coupon_is_still_listed(self) -> None:
+        """没被用到的券仍要提示：只买 1 份薯条时买一送一未生效。"""
+        code = next(c for c, it in self.idx["items"].items()
+                    if it["name"] == "薯条")
+        lines, total, hits, _ = adviser.apply_coupons([(code, 1)], self.idx)
+        self.assertFalse(hits, "1 份薯条不应触发买一送一")
+        plan = adviser.Plan(mode="balanced", people=1, lines=lines, total=total)
+        coupon = SimpleNamespace(title="中薯条买一送一", face_value=13.5,
+                                 value_source="probe", kind="bogo")
+        listed = adviser.coupons_for_plan(plan, self.idx, [coupon])
+        self.assertEqual([c["title"] for c in listed], ["中薯条买一送一"])
 
 
 class TestMealsSelection(unittest.TestCase):

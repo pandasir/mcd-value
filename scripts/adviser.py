@@ -35,6 +35,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass, field, asdict
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -151,6 +152,18 @@ def load_index() -> dict:
     if not INDEX.exists():
         raise SystemExit("缺少 data/index.json，请先运行 scripts/build_index.py")
     return json.loads(INDEX.read_text(encoding="utf-8"))
+
+
+def snapshot_age_days(idx: dict) -> int | None:
+    """菜单快照距今多少天；时间字段缺失或格式不认识时返回 None —— 不猜。"""
+    captured = (idx.get("store") or {}).get("capturedAt")
+    if not captured:
+        return None
+    try:
+        when = datetime.strptime(captured, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+    return max(0, (datetime.now() - when).days)
 
 
 def tags_of(name: str) -> set[str]:
@@ -347,13 +360,21 @@ def solve(idx: dict, pool: list[dict], budget: float, people: int, mode: str,
         subtotal = round(sum(l.subtotal for l in lines), 2)
         list_total = round(sum(l.list_subtotal or l.subtotal for l in lines), 2)
         tiers = {idx["items"][code].get("priceTier", "standard") for code, _ in codes}
+        # 方案级口径取「最严」的那一档：含会员价商品的方案必须标 member，
+        # 否则 --member 下会员价会顺着方案字段冒充普通价（默认池里没有 member 件）。
+        if "member" in tiers:
+            price_tier = "member"
+        elif "promo" in tiers:
+            price_tier = "promo"
+        else:
+            price_tier = "standard"
         plan = Plan(
             mode=mode, people=people, lines=lines,
             subtotal=subtotal, total=total, saved=round(subtotal - total, 2),
             per_person=round(total / people, 2), nutrition=nut, confidence=conf,
             score=round(score_plan(mode, total, people, nut), 3),
             list_total=list_total, list_gap=round(list_total - subtotal, 2),
-            price_tier="promo" if "promo" in tiers else "standard",
+            price_tier=price_tier,
             needs_verify=verify or ["价格与库存以门店实时结果为准"],
         )
         if hits:
@@ -378,8 +399,12 @@ def solve(idx: dict, pool: list[dict], budget: float, people: int, mode: str,
         for staple, share, drink, dessert in itertools.product(
             staples, share_sides, [None] + drinks, [None] + desserts
         ):
-            picks = [x for x in (staple, share, drink, dessert) if x]
-            if sum(x["price"] for x in picks) * people > budget + 1e-6:
+            # 预剪枝必须与真实计价口径一致：拼盘只买 1 份，不能乘人数。
+            # 这里曾把 share 也乘上 people —— 4 人 ¥150 时，所有拼盘都被误判超预算，
+            # 94 个真正可行的分享装组合被剪光，CLI 一个都出不来。
+            cost = staple["price"] * people + share["price"]
+            cost += sum(x["price"] * people for x in (drink, dessert) if x)
+            if cost > budget + 1e-6:
                 continue
             codes = [(staple["code"], people), (share["code"], 1)]
             codes += [(x["code"], people) for x in (drink, dessert) if x]
@@ -419,13 +444,20 @@ def plan_components(plan: Plan, idx: dict) -> set[str]:
 
 
 def coupons_for_plan(plan: Plan, idx: dict, coupons: list) -> list[dict]:
-    """本单能用上的券：券对齐到的商品出现在方案的实际组成里。"""
+    """本单还能**再用**的券：券对齐到的商品出现在方案的实际组成里。
+
+    已经通过 `apply_coupons` 折进总价的券要排除掉 —— 否则同一张券
+    会在「总价」和「再省」里各算一次，违反「三种省钱口径不得相加」。
+    """
     import build_index as BI
     import coupon_doctor as CD
 
+    applied = {line.applied_coupon for line in plan.lines if line.applied_coupon}
     comps = plan_components(plan, idx)
     hits = []
     for c in coupons:
+        if c.title in applied:
+            continue
         target = CD.NAME_ALIGN.get(c.title)
         if not target or c.face_value is None:
             continue
@@ -647,10 +679,16 @@ def render(idx: dict, plans: list[Plan], args) -> str:
         out.append(head)
         for l in p.lines:
             cp = f"  ← {l.applied_coupon}" if l.applied_coupon else ""
-            mark = ""
+            # 明细必须显示**实付**：总价按券后算，明细按原价算会让两者加不起来
+            # （实测出现过明细合计 ¥75.8、总价 ¥71.8，只靠「已省」暗示）。
+            paid = l.paid if l.applied_coupon else l.subtotal
+            notes = []
+            if l.applied_coupon:
+                notes.append(f"原 ¥{l.subtotal:.1f}")
             if l.list_price is not None:
-                mark = f"（标价 ¥{l.list_subtotal:.1f}）"
-            out.append(f"  · {l.name} ×{l.qty}　¥{l.subtotal:.1f}{mark}{cp}")
+                notes.append(f"标价 ¥{l.list_subtotal:.1f}")
+            note = f"（{'，'.join(notes)}）" if notes else ""
+            out.append(f"  · {l.name} ×{l.qty}　¥{paid:.1f}{note}{cp}")
         n = p.nutrition
         pp = p.people
         out.append(f"  营养/人：{n['kcal']/pp:.0f} kcal | 蛋白 {n['protein']/pp:.1f}g "
@@ -663,7 +701,8 @@ def render(idx: dict, plans: list[Plan], args) -> str:
             out.append(f"  ⓘ {note}")
         for c in p.coupons:
             src = CD.VALUE_SOURCE_LABEL.get(c["value_source"], "来源未知")
-            out.append(f"  🎟️ 本单可用：{c['title']}　再省 ¥{c['face_value']:.1f}（{src}）")
+            out.append(f"  🎟️ 本单还可再用：{c['title']}"
+                       f"　额外省 ¥{c['face_value']:.1f}（{src}，未计入上表）")
         out.append("  下单参数：" + json.dumps([{"productCode": l.code, "quantity": l.qty}
                                             for l in p.lines], ensure_ascii=False))
     out.append("─" * 46)
@@ -672,6 +711,10 @@ def render(idx: dict, plans: list[Plan], args) -> str:
         if excluded:
             out.append(f"ⓘ 已排除 {excluded} 件需麦金卡会员价的商品"
                        "（用 --member 按会员价纳入）。")
+    age = snapshot_age_days(idx)
+    if age is not None and age > 30:
+        out.append(f"ⓘ 菜单快照为 {age} 天前（{store['capturedAt']}），"
+                   "价格与供应可能已变动。")
     out.append("⚠️ 价格为门店实时快照口径，最终以 calculate-price 结果为准；"
                "券需门店核验。")
     return "\n".join(out)
@@ -700,10 +743,22 @@ def main() -> int:
                     help="按麦金卡会员价计入（默认只用无条件价；促销价始终计入）")
     ap.add_argument("--discounts", action="store_true",
                     help="不求解，改为扫描全菜单的门店标价与现价差额")
+    ap.add_argument("--discount-top", type=int, default=12,
+                    help="--discounts 时列出多少条（默认 12）")
     ap.add_argument("--intent", default=None,
                     help="按意图比价，如 --intent \"巨无霸+薯条+可乐\"")
     ap.add_argument("--json", action="store_true", help="输出结构化 JSON")
     args = ap.parse_args()
+
+    # 参数校验：非法值应给出可读提示，而不是在求解器深处抛除零 / 空结果。
+    if args.people < 1:
+        ap.error("--people 必须是 ≥ 1 的整数（当前 %d）" % args.people)
+    if args.budget <= 0:
+        ap.error("--budget 必须大于 0（当前 %.2f）" % args.budget)
+    if args.top < 1:
+        ap.error("--top 必须是 ≥ 1 的整数（当前 %d）" % args.top)
+    if args.discount_top < 1:
+        ap.error("--discount-top 必须是 ≥ 1 的整数（当前 %d）" % args.discount_top)
 
     args.banned = {k for k in TAG_RULES if getattr(args, f"no_{k}")}
 
@@ -719,7 +774,7 @@ def main() -> int:
         return 0
 
     if args.discounts:
-        rows = discount_scan(idx, top=args.top if args.top > 3 else 12)
+        rows = discount_scan(idx, top=args.discount_top)
         if args.json:
             print(json.dumps({"store": idx["store"], "discounts": rows},
                              ensure_ascii=False, indent=2))
